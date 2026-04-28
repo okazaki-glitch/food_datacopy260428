@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>教材コピー v1.1.1</title>
+  <title>教材コピー v1.1.2</title>
   <style>
     body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; line-height: 1.6; padding: 16px; }
     .card { border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px; max-width: 720px; margin: 0 auto; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
@@ -20,7 +20,11 @@
   <script>
     let JOB_ID = null;
     let TICKING = false;
-    let FINISHED = false; // 完了後の再実行ガード
+    let FINISHED = false;
+    let LOG_SEQ = 0;
+
+    const NORMAL_DELAY_MS = 1000;
+    const ERROR_DELAY_MS = 5000;
     const DONE_MESSAGE = 'コピーが終了しました。ブラウザを閉じてください。';
 
     function $(sel){ return document.querySelector(sel); }
@@ -43,6 +47,17 @@
       $('#logs').scrollTop = $('#logs').scrollHeight;
     }
 
+    function appendServerLogs(res){
+      if (!res || !Array.isArray(res.logs)) return;
+      res.logs.forEach(log => {
+        const seq = Number(log.seq) || 0;
+        if (seq > LOG_SEQ) {
+          appendLog(log.message || '');
+          LOG_SEQ = seq;
+        }
+      });
+    }
+
     function setUiWorking(working){
       if (FINISHED) {
         $('#start').disabled = true;
@@ -50,19 +65,23 @@
         return;
       }
       $('#start').disabled = working;
-      $('#start').textContent = working ? '準備中…' : 'コピー開始';
+      $('#start').textContent = working ? 'コピー中…' : 'コピー開始';
     }
 
     function start() {
-      if (FINISHED) return; // 完了後は何もしない
+      if (FINISHED || TICKING) return;
 
+      LOG_SEQ = 0;
+      $('#logs').textContent = '';
+      setPercent(0);
       setUiWorking(true);
       setStatus('初期化中…');
+
       google.script.run.withSuccessHandler(res => {
         if (res && res.jobId) {
           JOB_ID = res.jobId;
           appendLog(`ジョブ開始: ${JOB_ID}`);
-          tick(); // 最初の実行
+          stepThenPoll();
         } else {
           setUiWorking(false);
           setStatus('初期化に失敗しました。');
@@ -73,65 +92,90 @@
       }).startCopyJob();
     }
 
-    function tick(){
-      if (!JOB_ID) return;
-      if (TICKING) return;
+    function stepThenPoll(){
+      if (!JOB_ID || FINISHED || TICKING) return;
       TICKING = true;
 
       google.script.run.withSuccessHandler(res => {
         TICKING = false;
-        if (res && res.error) {
-          setStatus(res.error);
-          setUiWorking(false);
-          return;
-        }
-        if (!res) {
-          setStatus('不明な応答。');
-          setUiWorking(false);
-          return;
-        }
+        renderProgress(res);
 
-        setPercent(res.percent || 0);
-        if (res.lastMsg) appendLog(res.lastMsg);
-        if (res.createdParentName) {
-          $('#parent').textContent = res.createdParentName;
-          $('#parentWrap').style.display = 'inline-block';
-        }
-
-        if (res.status === 'done') {
-          FINISHED = true;
-          setStatus('🎉 完了しました。');
-          document.title = 'コピー完了';
-
-          // ボタン非表示＆メッセージ表示
-          $('#start').disabled = true;
-          $('#start').style.display = 'none';
-          const doneEl = $('#doneMsg');
-          doneEl.textContent = DONE_MESSAGE;
-          doneEl.style.display = 'block';
-
-          return;
-        } else if (res.status === 'running') {
-          setStatus(`処理中… (${res.done}/${res.total})`);
-          setTimeout(stepThenPoll, 250);
-        } else {
-          setStatus('予期せぬ状態: ' + res.status);
-          setUiWorking(false);
+        if (res && res.status === 'running') {
+          setTimeout(stepThenPoll, nextDelay(res));
         }
       }).withFailureHandler(err => {
         TICKING = false;
-        appendLog('エラー: ' + err.message);
-        setTimeout(stepThenPoll, 600);
-      }).getProgress(JOB_ID);
+        appendLog('処理エラー: ' + err.message);
+        setStatus('一時エラーのため再試行待機中…');
+        setTimeout(stepThenPoll, ERROR_DELAY_MS + randomJitter());
+      }).processNext(JOB_ID, LOG_SEQ);
     }
 
-    function stepThenPoll(){
-      google.script.run.withSuccessHandler(_ => {
-        setTimeout(tick, 150);
-      }).withFailureHandler(err => {
-        appendLog('処理エラー: ' + err.message);
-        setTimeout(tick, 600);
-      }).processNext(JOB_ID);
+    function renderProgress(res){
+      if (res && res.error) {
+        appendLog(res.error);
+        if (typeof res.done === 'undefined') {
+          setStatus(res.error);
+          return;
+        }
+      }
+
+      if (!res) {
+        setStatus('不明な応答。');
+        setTimeout(stepThenPoll, ERROR_DELAY_MS + randomJitter());
+        return;
+      }
+
+      setPercent(res.percent || 0);
+      appendServerLogs(res);
+
+      if (res.createdParentName) {
+        $('#parent').textContent = res.createdParentName;
+        $('#parentWrap').style.display = 'inline-block';
+      }
+
+      if (res.status === 'done') {
+        FINISHED = true;
+        setPercent(100);
+        setStatus('完了しました。');
+        document.title = 'コピー完了';
+        $('#start').disabled = true;
+        $('#start').style.display = 'none';
+        const doneEl = $('#doneMsg');
+        doneEl.textContent = DONE_MESSAGE;
+        doneEl.style.display = 'block';
+        return;
+      }
+
+      if (res.status === 'failed') {
+        setUiWorking(false);
+        setStatus('コピーを完了できませんでした。ログを確認してください。');
+        if (res.errorMsg) appendLog(res.errorMsg);
+        return;
+      }
+
+      if (res.status === 'running') {
+        const wait = Number(res.retryAfterMs) || 0;
+        if (wait > 1000) {
+          setStatus(`再試行待機中… (${res.done}/${res.total})`);
+        } else {
+          setStatus(`処理中… (${res.done}/${res.total})`);
+        }
+        return;
+      }
+
+      setStatus('予期せぬ状態: ' + res.status);
+      setUiWorking(false);
+    }
+
+    function nextDelay(res){
+      const retryAfter = Number(res && res.retryAfterMs) || 0;
+      const base = retryAfter > 0 ? retryAfter : NORMAL_DELAY_MS;
+      return Math.max(800, Math.min(base, 60000)) + randomJitter();
+    }
+
+    function randomJitter(){
+      return Math.floor(Math.random() * 800);
     }
 
     // 初期化
@@ -144,7 +188,7 @@
 </head>
 <body>
   <div class="card">
-    <h2>教材コピー1.1.1</h2>
+    <h2>教材コピー1.1.2</h2>
     <p class="muted">
       コピー元: <span id="sources" class="mono">読み込み中…</span><br/>
       作成先: <span id="parentWrap" class="pill" style="display:none;">親フォルダ: <span id="parent" class="mono"></span></span>
@@ -156,7 +200,6 @@
       <span class="pill"><span id="pct">0%</span></span>
     </div>
 
-    <!-- 完了時メッセージ -->
     <p id="doneMsg" class="muted" style="display:none;"></p>
 
     <div class="progress"><div class="bar"></div></div>
