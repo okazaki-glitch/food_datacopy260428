@@ -1,6 +1,6 @@
 /***** 設定 *********************************************/
 
-const APP_VERSION = '1.1.2';
+const APP_VERSION = '1.1.3';
 
 // コピー元フォルダ（最大2つまで）
 const SOURCE_FOLDER_IDS = [
@@ -11,7 +11,7 @@ const SOURCE_FOLDER_IDS = [
 // 親フォルダ名（空ならマイドライブ直下）
 const DEST_PARENT_FOLDER_NAME = ''; // 例: '2025_春_情報A'
 
-// 一度に処理するタスク数。多数同時実行時のDrive負荷を抑えるため小さめにする。
+// 一度に処理する作業数。多数同時実行時のDrive負荷を抑えるため小さめにする。
 const TASK_CHUNK_SIZE = 4;
 
 // Drive操作1回あたりの短期リトライ設定
@@ -19,7 +19,7 @@ const RETRY_MAX = 4;
 const RETRY_BASE_MS = 500;
 const RETRY_MAX_WAIT_MS = 8000;
 
-// タスク単位の長期リトライ設定。混雑時は同じタスクを後続リクエストで再試行する。
+// 作業単位の長期リトライ設定。混雑時は同じ作業を後続リクエストで再試行する。
 const TASK_RETRY_MAX = 12;
 const TASK_RETRY_BASE_MS = 3000;
 const TASK_RETRY_MAX_WAIT_MS = 60000;
@@ -45,7 +45,7 @@ function doGet() {
 
 /**
  * クライアントの「コピー開始」から最初に呼ばれる。
- * 1) タスク列（キュー）を組み立て、2) 進捗をUserPropertiesに保存し、3) jobIdを返す。
+ * 大量のキューは保存せず、現在位置だけを小さく保存して容量超過を避ける。
  */
 function startCopyJob() {
   const lock = LockService.getUserLock();
@@ -55,100 +55,44 @@ function startCopyJob() {
 
   try {
     const userProps = PropertiesService.getUserProperties();
-    const jobId = Utilities.getUuid();
-    const userRoot = DriveApp.getRootFolder();
+    cleanupJobProperties_(userProps);
 
-    let parentFolderId = userRoot.getId();
+    const jobId = Utilities.getUuid();
+    const sourceIds = SOURCE_FOLDER_IDS
+      .map(id => String(id || '').trim())
+      .filter(id => !!id);
+
     const parentFolderName = DEST_PARENT_FOLDER_NAME && DEST_PARENT_FOLDER_NAME.trim()
       ? DEST_PARENT_FOLDER_NAME.trim()
       : '';
 
-    const queue = [];
-
-    if (parentFolderName) {
-      pushTask_(queue, {
-        type: 'mkdir_root',
-        name: parentFolderName,
-        destParentId: parentFolderId
-      });
-    }
-
-    SOURCE_FOLDER_IDS.forEach((id, idx) => {
-      if (!id || !String(id).trim()) {
-        pushTask_(queue, {
-          type: 'log',
-          message: `フォルダID ${idx + 1} が未設定のためスキップしました。`
-        });
-        return;
-      }
-
-      const sourceId = String(id).trim();
-
-      try {
-        const src = doWithRetry_(() => DriveApp.getFolderById(sourceId));
-        pushTask_(queue, {
-          type: 'mkdir_source_root',
-          srcId: sourceId,
-          destParentId: '__PARENT__'
-        });
-
-        const bfs = [{ folder: src, parentKey: sourceId }];
-
-        while (bfs.length) {
-          const current = bfs.shift();
-          const folder = current.folder;
-          const parentKey = current.parentKey;
-
-          const subFolders = doWithRetry_(() => folder.getFolders());
-          while (subFolders.hasNext()) {
-            const sub = subFolders.next();
-            pushTask_(queue, {
-              type: 'mkdir',
-              srcId: sub.getId(),
-              destParentId: parentKey
-            });
-            bfs.push({ folder: sub, parentKey: sub.getId() });
-          }
-
-          const files = doWithRetry_(() => folder.getFiles());
-          while (files.hasNext()) {
-            const file = files.next();
-            pushTask_(queue, {
-              type: 'copy',
-              srcId: file.getId(),
-              destParentId: parentKey
-            });
-          }
-        }
-
-        pushTask_(queue, {
-          type: 'verify_source_root',
-          srcId: sourceId
-        });
-      } catch (e) {
-        pushTask_(queue, {
-          type: 'log',
-          message: `参照不可または権限不足のためスキップしました: ${sourceId}（${errorMessage_(e)}）`
-        });
-      }
-    });
-
     const state = {
       jobId,
       status: 'running',
-      total: queue.length,
-      done: 0,
       startedAt: Date.now(),
+      total: sourceIds.length + (parentFolderName ? 1 : 0),
+      done: 0,
+      sourceIndex: 0,
+      sources: sourceIds.map(id => ({ srcId: id, started: false, done: false })),
+      stack: [],
+      verifyStarted: false,
+      verifyStack: [],
+      idMap: {},
+      parentRequestedName: parentFolderName,
+      parentReady: !parentFolderName,
+      parentFolderId: DriveApp.getRootFolder().getId(),
+      createdParentName: '',
       lastMsg: '',
       logs: [],
       logSeq: 0,
-      queue,
-      idMap: {},
-      parentFolderId,
-      createdParentName: '',
       nextRunAt: 0,
+      retry: null,
       errorMsg: ''
     };
+
+    if (SOURCE_FOLDER_IDS.length !== sourceIds.length) {
+      pushLog_(state, '未設定のコピー元フォルダIDをスキップしました。');
+    }
 
     saveState_(userProps, jobKey_(jobId), state);
     return { jobId, total: state.total, version: APP_VERSION };
@@ -158,8 +102,8 @@ function startCopyJob() {
 }
 
 /**
- * チャンク実行：最大TASK_CHUNK_SIZE件のタスクを消化し、進捗を返す。
- * 失敗したタスクは捨てず、同じタスクを時間を置いて再試行する。
+ * チャンク実行：最大TASK_CHUNK_SIZE件の作業を進め、進捗を返す。
+ * 失敗した作業は破棄せず、同じ位置から時間を置いて再試行する。
  */
 function processNext(jobId, afterLogSeq) {
   const lock = LockService.getUserLock();
@@ -190,29 +134,31 @@ function processNext(jobId, afterLogSeq) {
     }
 
     let processed = 0;
-    while (processed < TASK_CHUNK_SIZE && state.queue.length > 0 && state.status === 'running') {
-      const task = state.queue[0];
-      if (task.notBefore && task.notBefore > Date.now()) {
-        state.nextRunAt = task.notBefore;
+    let guard = 0;
+    while (processed < TASK_CHUNK_SIZE && state.status === 'running' && guard < 100) {
+      guard++;
+      if (state.nextRunAt && state.nextRunAt > Date.now()) {
         break;
       }
 
       try {
-        runTask_(state, task);
-        state.queue.shift();
+        const result = processOneAction_(state);
+        if (result.finished) {
+          break;
+        }
+        if (!result.worked) {
+          continue;
+        }
+
+        state.total += result.totalDelta || 0;
         state.done++;
+        state.retry = null;
         state.nextRunAt = 0;
         processed++;
       } catch (err) {
-        registerTaskFailure_(state, task, err);
+        registerStepFailure_(state, err);
         break;
       }
-    }
-
-    if (state.status === 'running' && state.queue.length === 0) {
-      state.status = 'done';
-      state.done = state.total;
-      pushLog_(state, 'コピーと検証が完了しました。');
     }
 
     saveState_(userProps, key, state);
@@ -234,242 +180,311 @@ function getProgress(jobId, afterLogSeq) {
   }
 
   try {
-    const raw = loadState_(PropertiesService.getUserProperties(), jobKey_(jobId));
-    if (!raw) {
+    const state = loadState_(PropertiesService.getUserProperties(), jobKey_(jobId));
+    if (!state) {
       return { error: 'ジョブが見つかりません。' };
     }
-    normalizeState_(raw);
-    return summarize_(raw, afterLogSeq);
+    normalizeState_(state);
+    return summarize_(state, afterLogSeq);
   } finally {
     lock.releaseLock();
   }
 }
 
-/** UI表示用のサマリー */
-function summarize_(state, afterLogSeq) {
-  const percent = state.total === 0 ? 100 : Math.floor((state.done / state.total) * 100);
-  const retryAfterMs = getRetryAfterMs_(state);
+/** 1作業だけ進める。実作業がなかった場合はworked=falseを返す。 */
+function processOneAction_(state) {
+  if (!state.parentReady) {
+    return createRequestedParent_(state);
+  }
+
+  if (state.sourceIndex < state.sources.length) {
+    const source = state.sources[state.sourceIndex];
+    if (!source.started) {
+      return createSourceRoot_(state, source);
+    }
+
+    if (state.stack.length > 0) {
+      return processCopyStackStep_(state);
+    }
+
+    source.done = true;
+    state.sourceIndex++;
+    return { worked: false };
+  }
+
+  if (!state.verifyStarted) {
+    startVerification_(state);
+    return { worked: false };
+  }
+
+  if (state.verifyStack.length > 0) {
+    return processVerifyStackStep_(state);
+  }
+
+  state.status = 'done';
+  state.done = Math.max(state.done, state.total);
+  pushLog_(state, 'コピーと検証が完了しました。');
+  return { worked: false, finished: true };
+}
+
+function createRequestedParent_(state) {
+  state.activeLabel = `親フォルダ: ${state.parentRequestedName}`;
+  const root = doWithRetry_(() => DriveApp.getRootFolder());
+  if (!state.parentDestName) {
+    state.parentDestName = generateNonConflictName_(root, state.parentRequestedName);
+  }
+  const dest = ensureNamedFolder_(root, state.parentDestName);
+  state.parentFolderId = dest.getId();
+  state.createdParentName = state.parentDestName;
+  state.parentReady = true;
+  pushLog_(state, `親フォルダ「${state.parentDestName}」を作成しました。`);
+  return { worked: true };
+}
+
+function createSourceRoot_(state, source) {
+  state.activeLabel = `コピー先ルート作成: ${source.srcId}`;
+  const src = doWithRetry_(() => DriveApp.getFolderById(source.srcId));
+  const parent = doWithRetry_(() => DriveApp.getFolderById(state.parentFolderId));
+
+  if (!source.destName) {
+    source.destName = generateNonConflictName_(parent, src.getName());
+  }
+
+  const dest = ensureNamedFolder_(parent, source.destName);
+  state.idMap[source.srcId] = dest.getId();
+  source.destId = dest.getId();
+  source.started = true;
+  state.stack.push(newFolderWork_(source.srcId, dest.getId()));
+  pushLog_(state, `フォルダ作成: ${source.destName}`);
+
+  // ルートフォルダはコピー作業として初期totalに含めているため、検証作業分だけ加算する。
+  return { worked: true, totalDelta: 1 };
+}
+
+function processCopyStackStep_(state) {
+  const item = state.stack[state.stack.length - 1];
+
+  if (item.phase === 'folders') {
+    const iterator = getFolderIterator_(item.srcId, item.folderToken);
+    if (iterator.hasNext()) {
+      const sub = iterator.next();
+      item.folderToken = getContinuationToken_(iterator);
+
+      state.activeLabel = `フォルダ作成: ${sub.getName()}`;
+      const parentDest = doWithRetry_(() => DriveApp.getFolderById(item.destId));
+      const subDest = ensureNamedFolder_(parentDest, sub.getName());
+      state.idMap[sub.getId()] = subDest.getId();
+      state.stack.push(newFolderWork_(sub.getId(), subDest.getId()));
+      pushLog_(state, `フォルダ作成: ${sub.getName()}`);
+
+      // サブフォルダのコピー作業1件と検証作業1件を追加する。
+      return { worked: true, totalDelta: 2 };
+    }
+
+    item.phase = 'files';
+    item.folderToken = '';
+    return { worked: false };
+  }
+
+  if (item.phase === 'files') {
+    const iterator = getFileIterator_(item.srcId, item.fileToken);
+    if (iterator.hasNext()) {
+      const file = iterator.next();
+      item.fileToken = getContinuationToken_(iterator);
+
+      state.activeLabel = `コピー: ${file.getName()}`;
+      const destFolder = doWithRetry_(() => DriveApp.getFolderById(item.destId));
+      copyFileToFolder_(state, file, destFolder, file.getName(), file.getId(), true);
+      pushLog_(state, `コピー: ${file.getName()}`);
+      return { worked: true, totalDelta: 1 };
+    }
+
+    state.stack.pop();
+    return { worked: false };
+  }
+
+  throw new Error('未知のコピー状態です。');
+}
+
+function startVerification_(state) {
+  state.verifyStarted = true;
+  state.verifyStack = [];
+
+  for (let i = state.sources.length - 1; i >= 0; i--) {
+    const source = state.sources[i];
+    const destId = state.idMap[source.srcId];
+    if (source.started && destId) {
+      state.verifyStack.push(newFolderWork_(source.srcId, destId));
+    }
+  }
+
+  pushLog_(state, 'コピー後の欠損チェックを開始しました。');
+}
+
+function processVerifyStackStep_(state) {
+  const item = state.verifyStack[state.verifyStack.length - 1];
+
+  if (item.phase === 'folders') {
+    const iterator = getFolderIterator_(item.srcId, item.folderToken);
+    if (iterator.hasNext()) {
+      const sub = iterator.next();
+      item.folderToken = getContinuationToken_(iterator);
+
+      const parentDest = doWithRetry_(() => DriveApp.getFolderById(item.destId));
+      let subDest = getFolderByIdOrNull_(state.idMap[sub.getId()]);
+      if (!subDest) {
+        state.activeLabel = `不足フォルダ補修: ${sub.getName()}`;
+        subDest = ensureNamedFolder_(parentDest, sub.getName());
+        state.idMap[sub.getId()] = subDest.getId();
+        pushLog_(state, `不足フォルダを補修: ${sub.getName()}`);
+      }
+
+      state.verifyStack.push(newFolderWork_(sub.getId(), subDest.getId()));
+      return { worked: false };
+    }
+
+    item.phase = 'files';
+    item.folderToken = '';
+    return { worked: false };
+  }
+
+  if (item.phase === 'files') {
+    state.activeLabel = `欠損チェック: ${item.srcId}`;
+    const srcFolder = doWithRetry_(() => DriveApp.getFolderById(item.srcId));
+    const destFolder = doWithRetry_(() => DriveApp.getFolderById(item.destId));
+    const repaired = repairMissingFilesInFolder_(state, srcFolder, destFolder);
+    if (repaired > 0) {
+      pushLog_(state, `不足ファイルを補修: ${srcFolder.getName()}（${repaired}件）`);
+    } else {
+      pushLog_(state, `検証OK: ${srcFolder.getName()}`);
+    }
+    state.verifyStack.pop();
+    return { worked: true };
+  }
+
+  throw new Error('未知の検証状態です。');
+}
+
+function newFolderWork_(srcId, destId) {
   return {
-    jobId: state.jobId,
-    status: state.status,
-    total: state.total,
-    done: state.done,
-    percent,
-    lastMsg: state.lastMsg,
-    logs: logsSince_(state, afterLogSeq),
-    logSeq: state.logSeq || 0,
-    createdParentName: state.createdParentName || '',
-    retryAfterMs,
-    errorMsg: state.errorMsg || '',
-    version: APP_VERSION
+    srcId,
+    destId,
+    phase: 'folders',
+    folderToken: '',
+    fileToken: ''
   };
 }
 
-/** 単一タスクを実行 */
-function runTask_(state, task) {
-  switch (task.type) {
-    case 'log': {
-      pushLog_(state, task.message);
-      return;
-    }
-    case 'mkdir_root': {
-      const parent = doWithRetry_(() => DriveApp.getFolderById(state.parentFolderId));
-      const dest = ensureFolderForTask_(parent, task, task.name);
-      state.parentFolderId = dest.getId();
-      state.createdParentName = task.destName;
-      pushLog_(state, `親フォルダ「${task.destName}」を作成しました。`);
-      return;
-    }
-    case 'mkdir_source_root': {
-      const src = doWithRetry_(() => DriveApp.getFolderById(task.srcId));
-      const parent = doWithRetry_(() => DriveApp.getFolderById(state.parentFolderId));
-      const dest = ensureFolderForTask_(parent, task, src.getName());
-      state.idMap[task.srcId] = dest.getId();
-      pushLog_(state, `フォルダ作成: ${task.destName}`);
-      return;
-    }
-    case 'mkdir': {
-      const parentDestId = state.idMap[task.destParentId];
-      if (!parentDestId) {
-        throw new Error('親フォルダの解決に失敗しました。');
-      }
-      const srcFolder = doWithRetry_(() => DriveApp.getFolderById(task.srcId));
-      const parentDest = doWithRetry_(() => DriveApp.getFolderById(parentDestId));
-      const dest = ensureFolderForTask_(parentDest, task, srcFolder.getName());
-      state.idMap[task.srcId] = dest.getId();
-      pushLog_(state, `フォルダ作成: ${task.destName}`);
-      return;
-    }
-    case 'copy': {
-      const parentDestId = state.idMap[task.destParentId];
-      if (!parentDestId) {
-        throw new Error('親フォルダの解決に失敗しました。');
-      }
-      const parentDest = doWithRetry_(() => DriveApp.getFolderById(parentDestId));
-      const file = doWithRetry_(() => DriveApp.getFileById(task.srcId));
-      copyFileToFolder_(state, file, parentDest, file.getName(), task);
-      pushLog_(state, `コピー: ${task.destName}`);
-      return;
-    }
-    case 'verify_source_root': {
-      const result = verifyAndRepairSource_(state, task.srcId);
-      const sourceName = task.name || safeGetFolderName_(task.srcId) || task.srcId;
-      if (result.repairedFolders || result.repairedFiles) {
-        pushLog_(state, `検証で不足を補修: ${sourceName}（フォルダ${result.repairedFolders}件、ファイル${result.repairedFiles}件）`);
-      } else {
-        pushLog_(state, `検証OK: ${sourceName}`);
-      }
-      return;
-    }
-    default:
-      throw new Error('未知のタスクタイプ: ' + task.type);
-  }
-}
+/** 失敗した作業は同じ位置のまま、時間を置いて再試行する。 */
+function registerStepFailure_(state, err) {
+  const retry = state.retry || { attempts: 0 };
+  retry.attempts++;
+  retry.lastError = errorMessage_(err);
+  retry.label = state.activeLabel || '現在の作業';
+  state.retry = retry;
 
-/** 失敗したタスクはキュー先頭に残し、時間を置いて再試行する。 */
-function registerTaskFailure_(state, task, err) {
-  const attempts = (task.attempts || 0) + 1;
-  task.attempts = attempts;
-
-  const label = taskLabel_(task);
-  const message = errorMessage_(err);
-
-  if (attempts >= TASK_RETRY_MAX) {
+  if (retry.attempts >= TASK_RETRY_MAX) {
     state.status = 'failed';
-    state.errorMsg = `コピーを完了できませんでした: ${label} - ${message}`;
-    pushLog_(state, `失敗: ${label} - ${message}`);
+    state.errorMsg = `コピーを完了できませんでした: ${retry.label} - ${retry.lastError}`;
+    pushLog_(state, `失敗: ${retry.label} - ${retry.lastError}`);
     return;
   }
 
-  const waitMs = calculateTaskRetryDelay_(attempts);
-  task.notBefore = Date.now() + waitMs;
-  state.nextRunAt = task.notBefore;
-  pushLog_(state, `再試行待機 (${attempts}/${TASK_RETRY_MAX}): ${label} - ${message}`);
+  const waitMs = calculateTaskRetryDelay_(retry.attempts);
+  state.nextRunAt = Date.now() + waitMs;
+  pushLog_(state, `再試行待機 (${retry.attempts}/${TASK_RETRY_MAX}): ${retry.label} - ${retry.lastError}`);
 }
 
-/** コピー後に不足がないか確認し、不足フォルダと不足ファイルを補修する。 */
-function verifyAndRepairSource_(state, sourceRootId) {
-  const result = {
-    checkedFolders: 0,
-    checkedFiles: 0,
-    repairedFolders: 0,
-    repairedFiles: 0
-  };
-
-  const srcRoot = doWithRetry_(() => DriveApp.getFolderById(sourceRootId));
-  let destRoot = getFolderByIdOrNull_(state.idMap[sourceRootId]);
-
-  if (!destRoot) {
-    const parent = doWithRetry_(() => DriveApp.getFolderById(state.parentFolderId));
-    const repairTask = {
-      type: 'mkdir_source_root',
-      srcId: sourceRootId,
-      name: srcRoot.getName(),
-      taskNo: `verify-root-${sourceRootId}`
-    };
-    destRoot = ensureFolderForTask_(parent, repairTask, srcRoot.getName());
-    state.idMap[sourceRootId] = destRoot.getId();
-    result.repairedFolders++;
+/** フォルダ名で既存確認してから作成する。再試行時の重複作成を抑える。 */
+function ensureNamedFolder_(parentFolder, name) {
+  const existing = getFirstFolderByName_(parentFolder, name);
+  if (existing) {
+    return existing;
   }
+  return doWithRetry_(() => parentFolder.createFolder(name));
+}
 
-  const stack = [{ srcId: sourceRootId, destId: destRoot.getId() }];
-  while (stack.length) {
-    const item = stack.pop();
-    const srcFolder = doWithRetry_(() => DriveApp.getFolderById(item.srcId));
-    const destFolder = doWithRetry_(() => DriveApp.getFolderById(item.destId));
-    result.checkedFolders++;
-
-    const subFolders = doWithRetry_(() => srcFolder.getFolders());
-    while (subFolders.hasNext()) {
-      const sub = subFolders.next();
-      let subDest = getFolderByIdOrNull_(state.idMap[sub.getId()]);
-
-      if (!subDest) {
-        const repairTask = {
-          type: 'mkdir',
-          srcId: sub.getId(),
-          destParentId: item.srcId,
-          taskNo: `verify-folder-${sub.getId()}`
-        };
-        subDest = ensureFolderForTask_(destFolder, repairTask, sub.getName());
-        state.idMap[sub.getId()] = subDest.getId();
-        result.repairedFolders++;
-      }
-
-      stack.push({ srcId: sub.getId(), destId: subDest.getId() });
-    }
-
-    const destFileCounts = countFilesByName_(destFolder);
-    const files = doWithRetry_(() => srcFolder.getFiles());
-    while (files.hasNext()) {
-      const sourceFile = files.next();
-      const fileName = sourceFile.getName();
-      result.checkedFiles++;
-
-      if (destFileCounts[fileName] && destFileCounts[fileName] > 0) {
-        destFileCounts[fileName]--;
-        continue;
-      }
-
-      const repairTask = {
-        type: 'copy',
-        srcId: sourceFile.getId(),
-        destParentId: item.srcId,
-        taskNo: `verify-file-${sourceFile.getId()}`
-      };
-      copyFileToFolder_(state, sourceFile, destFolder, fileName, repairTask);
-      result.repairedFiles++;
+/**
+ * ファイルコピーは一時名で作成してから正式名に変更する。
+ * 通常コピーでは正式名が既にあればコピー済みとみなし、再試行時の重複を抑える。
+ */
+function copyFileToFolder_(state, sourceFile, destFolder, finalName, tempKey, skipIfFinalExists) {
+  if (skipIfFinalExists) {
+    const existingFinal = getFirstFileByName_(destFolder, finalName);
+    if (existingFinal) {
+      return existingFinal;
     }
   }
 
-  return result;
-}
-
-/** フォルダ作成はリトライ時に同じ名前を再利用し、重複作成を抑える。 */
-function ensureFolderForTask_(parentFolder, task, baseName) {
-  if (!task.destName) {
-    task.destName = generateNonConflictName_(parentFolder, baseName);
-  }
-
-  const existingById = getFolderByIdOrNull_(task.createdDestId);
-  if (existingById) {
-    return existingById;
-  }
-
-  const existingByName = getFirstFolderByName_(parentFolder, task.destName);
-  if (existingByName) {
-    task.createdDestId = existingByName.getId();
-    return existingByName;
-  }
-
-  const dest = doWithRetry_(() => parentFolder.createFolder(task.destName));
-  task.createdDestId = dest.getId();
-  return dest;
-}
-
-/** ファイルコピーは一時名で作成してから正式名に変更し、再試行時の重複を抑える。 */
-function copyFileToFolder_(state, sourceFile, destFolder, finalName, task) {
-  task.destName = finalName;
-  if (!task.tempName) {
-    task.tempName = makeTempFileName_(state.jobId, task.taskNo || task.srcId);
-  }
-
-  let copied = getFileByIdOrNull_(task.copiedDestId);
+  const tempName = makeTempFileName_(state.jobId, tempKey || sourceFile.getId());
+  let copied = getFirstFileByName_(destFolder, tempName);
   if (!copied) {
-    copied = getFirstFileByName_(destFolder, task.tempName);
-  }
-
-  if (!copied) {
-    copied = doWithRetry_(() => sourceFile.makeCopy(task.tempName, destFolder));
-    task.copiedDestId = copied.getId();
+    copied = doWithRetry_(() => sourceFile.makeCopy(tempName, destFolder));
   }
 
   if (copied.getName() !== finalName) {
     doWithRetry_(() => copied.setName(finalName));
   }
-
-  task.copiedDestId = copied.getId();
   return copied;
+}
+
+/** コピー先のファイル数を名前単位で照合し、不足分だけ補修する。 */
+function repairMissingFilesInFolder_(state, srcFolder, destFolder) {
+  const sourceFilesByName = Object.create(null);
+  const sourceFiles = doWithRetry_(() => srcFolder.getFiles());
+  while (sourceFiles.hasNext()) {
+    const file = sourceFiles.next();
+    const name = file.getName();
+    if (!sourceFilesByName[name]) {
+      sourceFilesByName[name] = [];
+    }
+    sourceFilesByName[name].push(file);
+  }
+
+  const destCounts = countFilesByName_(destFolder);
+  let repaired = 0;
+
+  Object.keys(sourceFilesByName).forEach(name => {
+    const files = sourceFilesByName[name];
+    const missing = files.length - (destCounts[name] || 0);
+    if (missing <= 0) {
+      return;
+    }
+
+    for (let i = 0; i < missing; i++) {
+      const file = files[files.length - 1 - i];
+      copyFileToFolder_(state, file, destFolder, name, `repair-${file.getId()}-${i}`, false);
+      repaired++;
+    }
+  });
+
+  return repaired;
+}
+
+function getFolderIterator_(folderId, token) {
+  return doWithRetry_(() => {
+    if (token) {
+      return DriveApp.continueFolderIterator(token);
+    }
+    return DriveApp.getFolderById(folderId).getFolders();
+  });
+}
+
+function getFileIterator_(folderId, token) {
+  return doWithRetry_(() => {
+    if (token) {
+      return DriveApp.continueFileIterator(token);
+    }
+    return DriveApp.getFolderById(folderId).getFiles();
+  });
+}
+
+function getContinuationToken_(iterator) {
+  try {
+    return iterator.getContinuationToken();
+  } catch (e) {
+    return '';
+  }
 }
 
 /** Drive操作の短期リトライ（指数バックオフ＋ジッター） */
@@ -488,12 +503,12 @@ function doWithRetry_(fn) {
   throw lastErr || new Error('不明なエラー');
 }
 
-/** 安全にフォルダ名を取得（参照不可ならnull） */
+/** 安全にフォルダ名を取得（参照不可ならID表示） */
 function safeGetFolderName_(id) {
   try {
     return doWithRetry_(() => DriveApp.getFolderById(id).getName());
   } catch (e) {
-    return null;
+    return `ID: ${id}（参照不可）`;
   }
 }
 
@@ -542,17 +557,8 @@ function getFolderByIdOrNull_(id) {
   }
 }
 
-function getFileByIdOrNull_(id) {
-  if (!id) return null;
-  try {
-    return doWithRetry_(() => DriveApp.getFileById(id));
-  } catch (e) {
-    return null;
-  }
-}
-
 function countFilesByName_(folder) {
-  const counts = {};
+  const counts = Object.create(null);
   const files = doWithRetry_(() => folder.getFiles());
   while (files.hasNext()) {
     const file = files.next();
@@ -560,11 +566,6 @@ function countFilesByName_(folder) {
     counts[name] = (counts[name] || 0) + 1;
   }
   return counts;
-}
-
-function pushTask_(queue, task) {
-  task.taskNo = queue.length + 1;
-  queue.push(task);
 }
 
 function pushLog_(state, message) {
@@ -599,20 +600,47 @@ function normalizeLogEntry_(entry, idx) {
 
 function normalizeState_(state) {
   state.status = state.status || 'running';
-  state.queue = Array.isArray(state.queue) ? state.queue : [];
-  state.logs = Array.isArray(state.logs) ? state.logs : [];
-  state.idMap = state.idMap || {};
-  state.logSeq = Number(state.logSeq) || 0;
+  state.total = Number(state.total) || 0;
   state.done = Number(state.done) || 0;
-  state.total = Number(state.total) || state.queue.length;
+  state.sourceIndex = Number(state.sourceIndex) || 0;
+  state.sources = Array.isArray(state.sources) ? state.sources : [];
+  state.stack = Array.isArray(state.stack) ? state.stack : [];
+  state.verifyStarted = !!state.verifyStarted;
+  state.verifyStack = Array.isArray(state.verifyStack) ? state.verifyStack : [];
+  state.idMap = state.idMap || {};
+  state.parentReady = state.parentReady !== false;
+  state.parentFolderId = state.parentFolderId || DriveApp.getRootFolder().getId();
+  state.createdParentName = state.createdParentName || '';
+  state.logs = Array.isArray(state.logs) ? state.logs : [];
+  state.logSeq = Number(state.logSeq) || 0;
   state.nextRunAt = Number(state.nextRunAt) || 0;
+  state.retry = state.retry || null;
   state.errorMsg = state.errorMsg || '';
+}
 
-  // 旧形式のidxを持つジョブが残っていた場合は、未処理キューに変換する。
-  if (typeof state.idx === 'number' && state.idx > 0) {
-    state.queue = state.queue.slice(state.idx);
-    delete state.idx;
+/** UI表示用のサマリー */
+function summarize_(state, afterLogSeq) {
+  let percent = 0;
+  if (state.status === 'done') {
+    percent = 100;
+  } else if (state.total > 0) {
+    percent = Math.min(99, Math.floor((state.done / state.total) * 100));
   }
+
+  return {
+    jobId: state.jobId,
+    status: state.status,
+    total: state.total,
+    done: state.done,
+    percent,
+    lastMsg: state.lastMsg,
+    logs: logsSince_(state, afterLogSeq),
+    logSeq: state.logSeq || 0,
+    createdParentName: state.createdParentName || '',
+    retryAfterMs: getRetryAfterMs_(state),
+    errorMsg: state.errorMsg || '',
+    version: APP_VERSION
+  };
 }
 
 function calculateTaskRetryDelay_(attempts) {
@@ -628,10 +656,6 @@ function getRetryAfterMs_(state) {
 
 function makeTempFileName_(jobId, key) {
   return `__copying_${jobId}_${key}__`;
-}
-
-function taskLabel_(task) {
-  return task.destName || task.name || task.srcId || task.type;
 }
 
 function errorMessage_(err) {
@@ -694,13 +718,17 @@ function loadState_(props, key) {
   return raw ? JSON.parse(raw) : null;
 }
 
-/** HTMLテンプレートから呼ぶユーティリティ（表示用） */
-function getSourceFolderNames() {
-  return SOURCE_FOLDER_IDS.map(id => {
-    try {
-      return doWithRetry_(() => DriveApp.getFolderById(id).getName());
-    } catch (e) {
-      return `ID: ${id}（参照不可）`;
+/** 古いジョブ状態を削除し、PropertiesServiceの総容量超過を避ける。 */
+function cleanupJobProperties_(props) {
+  const all = props.getProperties();
+  Object.keys(all).forEach(key => {
+    if (key.indexOf('copyjob:') === 0) {
+      props.deleteProperty(key);
     }
   });
+}
+
+/** HTMLテンプレートから呼ぶユーティリティ（表示用） */
+function getSourceFolderNames() {
+  return SOURCE_FOLDER_IDS.map(id => safeGetFolderName_(id));
 }
