@@ -1,0 +1,168 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>教材コピー v1.1.1</title>
+  <style>
+    body { font-family: system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; line-height: 1.6; padding: 16px; }
+    .card { border: 1px solid #e5e7eb; border-radius: 12px; padding: 16px; max-width: 720px; margin: 0 auto; box-shadow: 0 1px 3px rgba(0,0,0,.06); }
+    .row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; }
+    button { padding: 10px 16px; border-radius: 10px; border: 1px solid #d1d5db; background: #111827; color: #fff; cursor: pointer; }
+    button[disabled] { opacity: .6; cursor: not-allowed; }
+    .muted { color: #6b7280; font-size: 14px; }
+    .progress { width: 100%; height: 14px; border-radius: 999px; background: #f3f4f6; overflow: hidden; }
+    .bar { height: 100%; width: 0%; background: #2563eb; transition: width .25s ease; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace; }
+    .logs { background: #0b1020; color: #e5edff; border-radius: 8px; padding: 10px; height: 220px; overflow: auto; font-size: 12px; }
+    .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; border: 1px solid #d1d5db; background: #f9fafb; font-size: 12px; }
+  </style>
+  <script>
+    let JOB_ID = null;
+    let TICKING = false;
+    let FINISHED = false; // 完了後の再実行ガード
+    const DONE_MESSAGE = 'コピーが終了しました。ブラウザを閉じてください。';
+
+    function $(sel){ return document.querySelector(sel); }
+
+    function setStatus(text){
+      $('#status').textContent = text;
+    }
+
+    function setPercent(p){
+      const pct = Math.max(0, Math.min(100, p|0));
+      $('.bar').style.width = pct + '%';
+      $('#pct').textContent = pct + '%';
+      document.title = `コピー進行中… ${pct}%`;
+    }
+
+    function appendLog(line){
+      const el = document.createElement('div');
+      el.textContent = line;
+      $('#logs').appendChild(el);
+      $('#logs').scrollTop = $('#logs').scrollHeight;
+    }
+
+    function setUiWorking(working){
+      if (FINISHED) {
+        $('#start').disabled = true;
+        $('#start').style.display = 'none';
+        return;
+      }
+      $('#start').disabled = working;
+      $('#start').textContent = working ? '準備中…' : 'コピー開始';
+    }
+
+    function start() {
+      if (FINISHED) return; // 完了後は何もしない
+
+      setUiWorking(true);
+      setStatus('初期化中…');
+      google.script.run.withSuccessHandler(res => {
+        if (res && res.jobId) {
+          JOB_ID = res.jobId;
+          appendLog(`ジョブ開始: ${JOB_ID}`);
+          tick(); // 最初の実行
+        } else {
+          setUiWorking(false);
+          setStatus('初期化に失敗しました。');
+        }
+      }).withFailureHandler(err => {
+        setUiWorking(false);
+        setStatus('初期化エラー: ' + err.message);
+      }).startCopyJob();
+    }
+
+    function tick(){
+      if (!JOB_ID) return;
+      if (TICKING) return;
+      TICKING = true;
+
+      google.script.run.withSuccessHandler(res => {
+        TICKING = false;
+        if (res && res.error) {
+          setStatus(res.error);
+          setUiWorking(false);
+          return;
+        }
+        if (!res) {
+          setStatus('不明な応答。');
+          setUiWorking(false);
+          return;
+        }
+
+        setPercent(res.percent || 0);
+        if (res.lastMsg) appendLog(res.lastMsg);
+        if (res.createdParentName) {
+          $('#parent').textContent = res.createdParentName;
+          $('#parentWrap').style.display = 'inline-block';
+        }
+
+        if (res.status === 'done') {
+          FINISHED = true;
+          setStatus('🎉 完了しました。');
+          document.title = 'コピー完了';
+
+          // ボタン非表示＆メッセージ表示
+          $('#start').disabled = true;
+          $('#start').style.display = 'none';
+          const doneEl = $('#doneMsg');
+          doneEl.textContent = DONE_MESSAGE;
+          doneEl.style.display = 'block';
+
+          return;
+        } else if (res.status === 'running') {
+          setStatus(`処理中… (${res.done}/${res.total})`);
+          setTimeout(stepThenPoll, 250);
+        } else {
+          setStatus('予期せぬ状態: ' + res.status);
+          setUiWorking(false);
+        }
+      }).withFailureHandler(err => {
+        TICKING = false;
+        appendLog('エラー: ' + err.message);
+        setTimeout(stepThenPoll, 600);
+      }).getProgress(JOB_ID);
+    }
+
+    function stepThenPoll(){
+      google.script.run.withSuccessHandler(_ => {
+        setTimeout(tick, 150);
+      }).withFailureHandler(err => {
+        appendLog('処理エラー: ' + err.message);
+        setTimeout(tick, 600);
+      }).processNext(JOB_ID);
+    }
+
+    // 初期化
+    window.addEventListener('load', () => {
+      google.script.run.withSuccessHandler(names => {
+        $('#sources').textContent = names.join(' / ');
+      }).getSourceFolderNames();
+    });
+  </script>
+</head>
+<body>
+  <div class="card">
+    <h2>教材コピー1.1.1</h2>
+    <p class="muted">
+      コピー元: <span id="sources" class="mono">読み込み中…</span><br/>
+      作成先: <span id="parentWrap" class="pill" style="display:none;">親フォルダ: <span id="parent" class="mono"></span></span>
+    </p>
+
+    <div class="row" style="margin: 12px 0;">
+      <button id="start" onclick="start()">コピー開始</button>
+      <span id="status" class="muted">待機中</span>
+      <span class="pill"><span id="pct">0%</span></span>
+    </div>
+
+    <!-- 完了時メッセージ -->
+    <p id="doneMsg" class="muted" style="display:none;"></p>
+
+    <div class="progress"><div class="bar"></div></div>
+
+    <h4>ログ</h4>
+    <div id="logs" class="logs mono"></div>
+  </div>
+</body>
+</html>
